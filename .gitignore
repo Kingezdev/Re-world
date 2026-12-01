@@ -1,0 +1,26 @@
+@'
+# Godot 3
+.import/
+export.cfg
+export_presets.cfg
+*.translation
+.mono/
+data_*/
+
+# Generated map data (regenerate with the Python script)
+chunks/
+
+# Python tooling
+__pycache__/
+*.pyc
+.venv/
+venv/
+cache/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.tmp
+'@ | Set-Content .gitignore
