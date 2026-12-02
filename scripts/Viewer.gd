@@ -15,8 +15,14 @@ const MAX_VIEW_WIDTH := 3000.0  # zoomed out beyond this, hide buildings
 # ---- Fog of war ----
 const FOG_HALF := 1280.0        # fog covers -1280..+1280 m around the origin
 const FOG_CELL := 8.0           # meters per fog pixel
-const REVEAL_RADIUS := 120.0    # meters revealed per click (and at the start)
+const REVEAL_RADIUS := 120.0    # meters revealed at the start (and by Shift+click)
 const REVEAL_TIME := 0.8        # seconds for a reveal to grow to full size
+const START_POS := Vector2.ZERO
+
+# ---- Unlocking (Step 5b.5a) ----
+# category id -> meters of fog cleared when that building is unlocked
+const UNLOCK_RADIUS = {1: 50.0, 2: 90.0, 3: 140.0, 4: 160.0}
+const CLICK_TOLERANCE_PX := 4.0   # how far outside a building a click still counts
 
 # ---- Smoke look (Step 5b.3) ----
 const FOG_DARK := Color(0.04, 0.04, 0.07)     # thin smoke color
@@ -35,7 +41,11 @@ var zoom_level := 1.5
 var pan_speed := 800.0
 var available := {}   # Vector2(cx, cy) -> file name
 var loaded := {}      # Vector2(cx, cy) -> MeshInstance2D
+var buildings := {}   # Vector2(cx, cy) -> Array of building dicts (loaded chunks only)
 var holder: Node2D
+
+var unlocked := {}    # building id -> {pos: Vector2, r: float}
+var status := "Click any house, shop, worship or civic building inside the clear area"
 
 var fog: Sprite
 var fog_img: Image
@@ -61,7 +71,7 @@ func _ready() -> void:
 	add_child(holder)
 
 	_make_fog()          # added after holder, so it draws on top of the buildings
-	reveal_now(Vector2.ZERO, REVEAL_RADIUS)   # start area is open immediately
+	reveal_now(START_POS, REVEAL_RADIUS)   # start area is open immediately
 
 	var dir := Directory.new()
 	if dir.open(CHUNK_DIR) != OK:
@@ -156,7 +166,7 @@ func _clear_circle(pos: Vector2, radius_m: float, skip_m: float) -> void:
 				fog_img.set_pixel(x, y, c)
 
 
-# Instant reveal (used for the start area).
+# Instant reveal (used for the start area and for rebuilding).
 func reveal_now(pos: Vector2, radius_m: float) -> void:
 	fog_img.lock()
 	_clear_circle(pos, radius_m, 0.0)
@@ -189,11 +199,89 @@ func _update_reveals(delta: float) -> void:
 	last_reveal_us = OS.get_ticks_usec() - t0
 
 
+# Full reset: smoke back, nothing unlocked, only the start area open.
 func reset_fog() -> void:
+	unlocked.clear()
+	rebuild_fog()
+	status = "Reset"
+
+
+# Rebuilds the fog from scratch using only START_POS and the unlocked list.
+# This is what loading a save will call later.
+func rebuild_fog() -> void:
 	reveals.clear()
 	fog_img.copy_from(fog_orig)
+	fog_img.lock()
+	_clear_circle(START_POS, REVEAL_RADIUS, 0.0)
+	for id in unlocked:
+		var u: Dictionary = unlocked[id]
+		_clear_circle(u["pos"], u["r"], 0.0)
+	fog_img.unlock()
 	fog_tex.set_data(fog_img)
-	reveal_now(Vector2.ZERO, REVEAL_RADIUS)
+
+
+# ---------------- unlocking ----------------
+
+# True if a world point sits inside an area that is already (nearly) clear.
+func _is_revealed(p: Vector2) -> bool:
+	if p.distance_to(START_POS) <= REVEAL_RADIUS * 0.8:
+		return true
+	for id in unlocked:
+		var u: Dictionary = unlocked[id]
+		if p.distance_to(u["pos"]) <= u["r"] * 0.8:
+			return true
+	return false
+
+
+# Returns {b: building dict, org: chunk origin} for the interactable building
+# closest to world point p (within a small click tolerance), or null.
+# Uses the exported bounding boxes.
+func _find_building(p: Vector2):
+	var tol: float = CLICK_TOLERANCE_PX * zoom_level   # tolerance in meters
+	var key := (p / chunk_size).floor()
+	if not buildings.has(key):
+		return null
+	var org: Vector2 = key * chunk_size
+	var local := p - org
+	var best = null
+	var best_d: float = INF
+	for b in buildings[key]:
+		if b.has("d"):
+			continue                          # decoration marker, not interactable
+		if not UNLOCK_RADIUS.has(int(b["t"])):
+			continue                          # "other" buildings are scenery
+		var bb: Array = b["bb"]
+		if local.x < bb[0] - tol or local.x > bb[2] + tol:
+			continue
+		if local.y < bb[1] - tol or local.y > bb[3] + tol:
+			continue
+		var c := Vector2((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
+		var d: float = local.distance_to(c)
+		if d < best_d:
+			best_d = d
+			best = {"b": b, "org": org}
+	return best
+
+
+func try_unlock(p: Vector2) -> void:
+	var hit = _find_building(p)
+	if hit == null:
+		status = "No unlockable building there"
+		return
+	var b: Dictionary = hit["b"]
+	var id: String = str(b["id"])
+	if unlocked.has(id):
+		status = "%s is already unlocked" % id
+		return
+	var bb: Array = b["bb"]
+	var center: Vector2 = hit["org"] + Vector2((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
+	if not _is_revealed(center):
+		status = "%s is still under the smoke: unlock something closer first" % id
+		return
+	var r: float = UNLOCK_RADIUS[int(b["t"])]
+	unlocked[id] = {"pos": center, "r": r}
+	start_reveal(center, r)
+	status = "Unlocked %s (category %d, radius %d m). Total unlocked: %d" % [id, int(b["t"]), int(r), unlocked.size()]
 
 
 # ---------------- chunks ----------------
@@ -214,6 +302,7 @@ func _update_chunks() -> void:
 		if key.x < min_c.x or key.x > max_c.x or key.y < min_c.y or key.y > max_c.y:
 			loaded[key].queue_free()
 			loaded.erase(key)
+			buildings.erase(key)
 
 	# load missing chunks, a few per frame
 	var budget := LOADS_PER_FRAME
@@ -261,6 +350,7 @@ func _load_chunk(key: Vector2) -> void:
 	mi.position = key * chunk_size
 	holder.add_child(mi)
 	loaded[key] = mi
+	buildings[key] = data["b"]               # kept for click tests (Step 5b.5a)
 
 
 func _read_json(path: String):
@@ -288,10 +378,10 @@ func _process(delta: float) -> void:
 	_update_chunks()
 	_update_reveals(delta)
 	fog.visible = fog_enabled and holder.visible
-	info.text = "FPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click reveals | [R] reset | growing %d | frame cost %d us" % [
+	info.text = "FPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | Shift+click free reveal | [R] reset | [B] rebuild | growing %d | cost %d us\n%s" % [
 		Engine.get_frames_per_second(), loaded.size(), available.size(),
 		int(get_viewport_rect().size.x * zoom_level), zoom_level,
-		"ON" if fog_enabled else "OFF", reveals.size(), last_reveal_us]
+		"ON" if fog_enabled else "OFF", reveals.size(), last_reveal_us, status]
 
 
 func _input(event: InputEvent) -> void:
@@ -301,7 +391,10 @@ func _input(event: InputEvent) -> void:
 		elif event.button_index == BUTTON_WHEEL_DOWN:
 			zoom_level = min(zoom_level * 1.15, 20.0)
 		elif event.button_index == BUTTON_LEFT:
-			start_reveal(get_global_mouse_position(), REVEAL_RADIUS)
+			if event.shift:
+				start_reveal(get_global_mouse_position(), REVEAL_RADIUS)   # debug reveal
+			else:
+				try_unlock(get_global_mouse_position())
 		cam.zoom = Vector2(zoom_level, zoom_level)
 
 	if event is InputEventKey and event.pressed and not event.echo:
@@ -309,3 +402,6 @@ func _input(event: InputEvent) -> void:
 			fog_enabled = not fog_enabled
 		elif event.scancode == KEY_R:
 			reset_fog()
+		elif event.scancode == KEY_B:
+			rebuild_fog()
+			status = "Fog rebuilt from %d unlocked buildings" % unlocked.size()
