@@ -17,6 +17,8 @@ CHUNK = 256
 SIMPLIFY_M = 0.8
 MIN_AREA_M2 = 12
 OUT_DIR = "chunks"   # relative to where you run the script: run from the project root
+NEAR_M = 15          # max distance (m) from an unmatched point to a building
+MARKER_M = 10        # side length (m) of the square drawn for a point with no building
 
 # category ids: 0 other, 1 residential, 2 commercial, 3 worship, 4 civic
 RESIDENTIAL = {"house", "residential", "detached", "semidetached_house",
@@ -27,10 +29,18 @@ WORSHIP = {"church", "mosque", "cathedral", "chapel", "temple", "synagogue"}
 CIVIC = {"school", "university", "college", "hospital", "civic", "public",
          "government", "fire_station", "kindergarten"}
 CIVIC_AMENITY = {"school", "university", "college", "hospital", "clinic",
-                 "townhall", "police", "fire_station", "kindergarten"}
+                 "townhall", "police", "fire_station", "kindergarten",
+                 "courthouse"}
+COMMERCIAL_AMENITY = {"bank", "pharmacy", "restaurant", "fast_food", "cafe", "bar",
+                      "fuel", "marketplace", "atm", "bureau_de_change"}
+PRIORITY = {3: 3, 4: 2, 2: 1}   # worship beats civic beats commercial
 
 
 def categorize(row, area):
+    pc = row.get("poi_cat")
+    if pc is not None and pc >= 0:
+        return int(pc)
+
     b = str(row.get("building", "")).lower()
     amenity = str(row.get("amenity", "")).lower()
     if amenity == "place_of_worship" or b in WORSHIP:
@@ -46,12 +56,67 @@ def categorize(row, area):
     return 0
 
 
+def poi_category(row):
+    amenity = str(row.get("amenity", "")).lower()
+    if amenity == "place_of_worship":
+        return 3
+    if amenity in CIVIC_AMENITY:
+        return 4
+    if amenity in COMMERCIAL_AMENITY or isinstance(row.get("shop"), str):
+        return 2
+    return None
+
+
+def build_poi_overrides(buildings, utm):
+    """Returns (override, leftovers).
+    override: {building position: category} for buildings that contain, or sit
+    within NEAR_M of, an amenity/shop point.
+    leftovers: GeoDataFrame of points that matched no building (cat, pid)."""
+    feats = ox.features_from_point((CENTER_LAT, CENTER_LON),
+                                   tags={"amenity": True, "shop": True}, dist=RADIUS_M)
+    feats = feats.to_crs(utm)
+    pts, cats, pids = [], [], []
+    for idx, row in feats.iterrows():
+        cat = poi_category(row)
+        if cat is None or row.geometry is None or row.geometry.is_empty:
+            continue
+        pts.append(row.geometry.representative_point())
+        cats.append(cat)
+        pids.append(f"poi_{idx[0][0]}{idx[1]}")
+    pois = gpd.GeoDataFrame({"cat": cats, "pid": pids}, geometry=pts, crs=utm)
+
+    bld = buildings[["geometry"]].copy()
+    bld["bidx"] = range(len(bld))
+
+    inside = gpd.sjoin(pois, bld, how="inner", predicate="within")
+    rest = pois.drop(index=inside.index.unique())
+    near = gpd.sjoin_nearest(rest, bld, how="inner",
+                             max_distance=NEAR_M, distance_col="dist")
+    leftovers = rest.drop(index=near.index.unique())
+
+    override = {}
+    for df in (inside, near):
+        for _, r in df.iterrows():
+            b, c = int(r["bidx"]), int(r["cat"])
+            if b not in override or PRIORITY[c] > PRIORITY[override[b]]:
+                override[b] = c
+    print(f"POIs: {len(pois)}, inside a building: {inside.index.nunique()}, "
+          f"snapped within {NEAR_M} m: {near.index.nunique()}, "
+          f"no building (drawn as markers): {len(leftovers)}, "
+          f"buildings recategorised: {len(override)}")
+    return override, leftovers
+
+
 def main():
     gdf = ox.features_from_point((CENTER_LAT, CENTER_LON),
                                  tags={"building": True}, dist=RADIUS_M)
     gdf = gdf[gdf.geometry.type.isin(["Polygon", "MultiPolygon"])]
     utm = gdf.estimate_utm_crs()
     gdf = gdf.to_crs(utm)
+
+    override, leftovers = build_poi_overrides(gdf, utm)
+    gdf["poi_cat"] = [override.get(i, -1) for i in range(len(gdf))]
+
     center = gpd.GeoSeries([Point(CENTER_LON, CENTER_LAT)], crs=4326).to_crs(utm).iloc[0]
     ox0, oy0 = center.x, center.y
 
@@ -99,6 +164,26 @@ def main():
             })
             kept += 1
 
+    # Points with no building: draw a small square marker, flagged "d": 1 (decor)
+    markers = 0
+    h = MARKER_M / 2
+    for _, p in leftovers.iterrows():
+        x = p.geometry.x - ox0
+        y = oy0 - p.geometry.y          # same Y flip as the buildings
+        cx, cy = int(x // CHUNK), int(y // CHUNK)
+        lx, ly = x - cx * CHUNK, y - cy * CHUNK
+        cat = int(p["cat"])
+        ch = chunks[(cx, cy)]
+        base = len(ch["v"]) // 2
+        ch["v"].extend([round(v, 2) for v in (lx - h, ly - h, lx + h, ly - h,
+                                              lx + h, ly + h, lx - h, ly + h)])
+        ch["i"].extend([base, base + 1, base + 2, base, base + 2, base + 3])
+        ch["c"].extend([cat] * 4)
+        ch["b"].append({"id": p["pid"], "t": cat, "d": 1,
+                        "bb": [round(lx - h, 1), round(ly - h, 1),
+                               round(lx + h, 1), round(ly + h, 1)]})
+        markers += 1
+
     if os.path.exists(OUT_DIR):
         shutil.rmtree(OUT_DIR)
     os.makedirs(OUT_DIR)
@@ -111,7 +196,7 @@ def main():
 
     counts = [len(ch["b"]) for ch in chunks.values()]
     tri_total = sum(len(ch["i"]) // 3 for ch in chunks.values())
-    print(f"Buildings kept: {kept}")
+    print(f"Buildings kept: {kept} (+ {markers} markers)")
     print(f"Chunks written: {len(chunks)}")
     print(f"Buildings per chunk: avg {sum(counts)/len(counts):.0f}, max {max(counts)}")
     print(f"Total triangles: {tri_total}")
