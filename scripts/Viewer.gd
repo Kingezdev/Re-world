@@ -17,12 +17,22 @@ const FOG_HALF := 1280.0        # fog covers -1280..+1280 m around the origin
 const FOG_CELL := 8.0           # meters per fog pixel
 const REVEAL_RADIUS := 120.0    # meters revealed at the start (and by Shift+click)
 const REVEAL_TIME := 0.8        # seconds for a reveal to grow to full size
-const START_POS := Vector2.ZERO
+# Where the player starts, in meters from the data center (x: east is +, west is -;
+# y: south is +, north is -). Keep both numbers between -850 and 850 (the data
+# only covers a 1,000 m radius).
+const START_POS := Vector2(-500.0, 0.0)
 
 # ---- Unlocking (Step 5b.5a) ----
 # category id -> meters of fog cleared when that building is unlocked
 const UNLOCK_RADIUS = {1: 50.0, 2: 90.0, 3: 140.0, 4: 160.0}
 const CLICK_TOLERANCE_PX := 4.0   # how far outside a building a click still counts
+
+# ---- Resources (Step 6a) ----
+const START_COINS := 30.0
+# category id -> coins to unlock
+const UNLOCK_COST = {1: 10.0, 2: 60.0, 3: 150.0, 4: 250.0}
+# category id -> coins earned per second once unlocked
+const INCOME = {1: 0.2, 2: 2.0, 3: 3.0, 4: 5.0}
 
 # ---- Smoke look (Step 5b.3) ----
 const FOG_DARK := Color(0.04, 0.04, 0.07)     # thin smoke color
@@ -44,7 +54,9 @@ var loaded := {}      # Vector2(cx, cy) -> MeshInstance2D
 var buildings := {}   # Vector2(cx, cy) -> Array of building dicts (loaded chunks only)
 var holder: Node2D
 
-var unlocked := {}    # building id -> {pos: Vector2, r: float}
+var unlocked := {}    # building id -> {pos: Vector2, r: float, t: int}
+var coins := START_COINS
+var income := 0.0     # coins per second, recalculated whenever unlocked changes
 var status := "Click any house, shop, worship or civic building inside the clear area"
 
 var fog: Sprite
@@ -60,7 +72,7 @@ var last_reveal_us := 0
 
 func _ready() -> void:
 	cam.current = true
-	cam.position = Vector2.ZERO
+	cam.position = START_POS
 	cam.zoom = Vector2(zoom_level, zoom_level)
 
 	var meta = _read_json(CHUNK_DIR + "/meta.json")
@@ -199,9 +211,11 @@ func _update_reveals(delta: float) -> void:
 	last_reveal_us = OS.get_ticks_usec() - t0
 
 
-# Full reset: smoke back, nothing unlocked, only the start area open.
+# Full reset: smoke back, nothing unlocked, start coins, only the start area open.
 func reset_fog() -> void:
 	unlocked.clear()
+	coins = START_COINS
+	_recalc_income()
 	rebuild_fog()
 	status = "Reset"
 
@@ -218,6 +232,14 @@ func rebuild_fog() -> void:
 		_clear_circle(u["pos"], u["r"], 0.0)
 	fog_img.unlock()
 	fog_tex.set_data(fog_img)
+
+
+# ---------------- resources ----------------
+
+func _recalc_income() -> void:
+	income = 0.0
+	for id in unlocked:
+		income += INCOME[int(unlocked[id]["t"])]
 
 
 # ---------------- unlocking ----------------
@@ -278,10 +300,17 @@ func try_unlock(p: Vector2) -> void:
 	if not _is_revealed(center):
 		status = "%s is still under the smoke: unlock something closer first" % id
 		return
-	var r: float = UNLOCK_RADIUS[int(b["t"])]
-	unlocked[id] = {"pos": center, "r": r}
+	var cat: int = int(b["t"])
+	var cost: float = UNLOCK_COST[cat]
+	if coins < cost:
+		status = "Not enough coins: %s costs %d, you have %d" % [id, int(cost), int(coins)]
+		return
+	coins -= cost
+	var r: float = UNLOCK_RADIUS[cat]
+	unlocked[id] = {"pos": center, "r": r, "t": cat}
+	_recalc_income()
 	start_reveal(center, r)
-	status = "Unlocked %s (category %d, radius %d m). Total unlocked: %d" % [id, int(b["t"]), int(r), unlocked.size()]
+	status = "Unlocked %s (category %d) for %d coins. Total unlocked: %d" % [id, cat, int(cost), unlocked.size()]
 
 
 # ---------------- chunks ----------------
@@ -375,10 +404,13 @@ func _process(delta: float) -> void:
 	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT):
 		dir.x += 1
 	cam.position += dir.normalized() * pan_speed * zoom_level * delta
+	coins += income * delta
 	_update_chunks()
 	_update_reveals(delta)
 	fog.visible = fog_enabled and holder.visible
-	info.text = "FPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | Shift+click free reveal | [R] reset | [B] rebuild | growing %d | cost %d us\n%s" % [
+	var mp := get_global_mouse_position()
+	info.text = "COINS %d  (+%.1f/s)  | unlocked %d | mouse (%d, %d) m\nFPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | Shift+click free reveal | [R] reset | [B] rebuild | growing %d | cost %d us\n%s" % [
+		int(coins), income, unlocked.size(), int(mp.x), int(mp.y),
 		Engine.get_frames_per_second(), loaded.size(), available.size(),
 		int(get_viewport_rect().size.x * zoom_level), zoom_level,
 		"ON" if fog_enabled else "OFF", reveals.size(), last_reveal_us, status]
@@ -392,7 +424,7 @@ func _input(event: InputEvent) -> void:
 			zoom_level = min(zoom_level * 1.15, 20.0)
 		elif event.button_index == BUTTON_LEFT:
 			if event.shift:
-				start_reveal(get_global_mouse_position(), REVEAL_RADIUS)   # debug reveal
+				start_reveal(get_global_mouse_position(), REVEAL_RADIUS)   # debug reveal, free
 			else:
 				try_unlock(get_global_mouse_position())
 		cam.zoom = Vector2(zoom_level, zoom_level)
