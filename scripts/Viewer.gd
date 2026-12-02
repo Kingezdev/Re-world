@@ -18,8 +18,7 @@ const FOG_CELL := 8.0           # meters per fog pixel
 const REVEAL_RADIUS := 120.0    # meters revealed at the start (and by Shift+click)
 const REVEAL_TIME := 0.8        # seconds for a reveal to grow to full size
 # Where the player starts, in meters from the data center (x: east is +, west is -;
-# y: south is +, north is -). Keep both numbers between -850 and 850 (the data
-# only covers a 1,000 m radius).
+# y: south is +, north is -). Keep both numbers between -850 and 850.
 const START_POS := Vector2(-500.0, 0.0)
 
 # ---- Unlocking (Step 5b.5a) ----
@@ -33,6 +32,11 @@ const START_COINS := 30.0
 const UNLOCK_COST = {1: 10.0, 2: 60.0, 3: 150.0, 4: 250.0}
 # category id -> coins earned per second once unlocked
 const INCOME = {1: 0.2, 2: 2.0, 3: 3.0, 4: 5.0}
+
+# ---- Saving (Step 6b) ----
+const SAVE_PATH := "user://save.json"
+const SAVE_VERSION := 1
+const AUTOSAVE_SECS := 10.0
 
 # ---- Smoke look (Step 5b.3) ----
 const FOG_DARK := Color(0.04, 0.04, 0.07)     # thin smoke color
@@ -58,6 +62,7 @@ var unlocked := {}    # building id -> {pos: Vector2, r: float, t: int}
 var coins := START_COINS
 var income := 0.0     # coins per second, recalculated whenever unlocked changes
 var status := "Click any house, shop, worship or civic building inside the clear area"
+var save_timer := 0.0
 
 var fog: Sprite
 var fog_img: Image
@@ -84,6 +89,7 @@ func _ready() -> void:
 
 	_make_fog()          # added after holder, so it draws on top of the buildings
 	reveal_now(START_POS, REVEAL_RADIUS)   # start area is open immediately
+	load_game()          # if a save exists, restore coins and unlocked buildings
 
 	var dir := Directory.new()
 	if dir.open(CHUNK_DIR) != OK:
@@ -98,6 +104,67 @@ func _ready() -> void:
 		f = dir.get_next()
 	dir.list_dir_end()
 	print("Found %d chunk files" % available.size())
+
+
+# ---------------- saving (Step 6b) ----------------
+
+# Writes coins and the unlocked list to user://save.json.
+# The fog is not saved: it is rebuilt from the unlocked list on load.
+func save_game() -> void:
+	var ul := {}
+	for id in unlocked:
+		var u: Dictionary = unlocked[id]
+		ul[id] = {"x": u["pos"].x, "y": u["pos"].y, "r": u["r"], "t": u["t"]}
+	var data := {"version": SAVE_VERSION, "coins": coins, "unlocked": ul}
+	var file := File.new()
+	if file.open(SAVE_PATH, File.WRITE) != OK:
+		status = "Save failed: cannot write " + SAVE_PATH
+		return
+	file.store_string(JSON.print(data))
+	file.close()
+	save_timer = 0.0
+
+
+# Returns true if a save was found and restored. A missing or damaged save
+# leaves the current game untouched.
+func load_game() -> bool:
+	var file := File.new()
+	if not file.file_exists(SAVE_PATH):
+		return false
+	if file.open(SAVE_PATH, File.READ) != OK:
+		status = "Load failed: cannot read " + SAVE_PATH
+		return false
+	var res := JSON.parse(file.get_as_text())
+	file.close()
+	if not (res.result is Dictionary):
+		status = "Load failed: save file is damaged"
+		return false
+	var data: Dictionary = res.result
+	if not (data.has("coins") and data.has("unlocked") and data["unlocked"] is Dictionary):
+		status = "Load failed: save file is missing data"
+		return false
+
+	var ul := {}
+	for id in data["unlocked"]:
+		var u = data["unlocked"][id]
+		if not (u is Dictionary and u.has("x") and u.has("y") and u.has("r") and u.has("t")):
+			continue
+		if not INCOME.has(int(u["t"])):
+			continue
+		ul[str(id)] = {"pos": Vector2(float(u["x"]), float(u["y"])), "r": float(u["r"]), "t": int(u["t"])}
+
+	unlocked = ul
+	coins = float(data["coins"])
+	_recalc_income()
+	rebuild_fog()
+	status = "Loaded save: %d unlocked, %d coins" % [unlocked.size(), int(coins)]
+	return true
+
+
+# Also saves when the window is closed.
+func _notification(what: int) -> void:
+	if what == MainLoop.NOTIFICATION_WM_QUIT_REQUEST:
+		save_game()
 
 
 # ---------------- fog ----------------
@@ -212,16 +279,18 @@ func _update_reveals(delta: float) -> void:
 
 
 # Full reset: smoke back, nothing unlocked, start coins, only the start area open.
+# Also overwrites the save, so a reset is permanent.
 func reset_fog() -> void:
 	unlocked.clear()
 	coins = START_COINS
 	_recalc_income()
 	rebuild_fog()
-	status = "Reset"
+	save_game()
+	status = "Reset (save overwritten)"
 
 
 # Rebuilds the fog from scratch using only START_POS and the unlocked list.
-# This is what loading a save will call later.
+# Loading a save calls this.
 func rebuild_fog() -> void:
 	reveals.clear()
 	fog_img.copy_from(fog_orig)
@@ -405,11 +474,14 @@ func _process(delta: float) -> void:
 		dir.x += 1
 	cam.position += dir.normalized() * pan_speed * zoom_level * delta
 	coins += income * delta
+	save_timer += delta
+	if save_timer >= AUTOSAVE_SECS:
+		save_game()
 	_update_chunks()
 	_update_reveals(delta)
 	fog.visible = fog_enabled and holder.visible
 	var mp := get_global_mouse_position()
-	info.text = "COINS %d  (+%.1f/s)  | unlocked %d | mouse (%d, %d) m\nFPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | Shift+click free reveal | [R] reset | [B] rebuild | growing %d | cost %d us\n%s" % [
+	info.text = "COINS %d  (+%.1f/s)  | unlocked %d | mouse (%d, %d) m\nFPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | Shift+click free reveal | [R] reset | [B] rebuild | [K] save | [L] load | growing %d | cost %d us\n%s" % [
 		int(coins), income, unlocked.size(), int(mp.x), int(mp.y),
 		Engine.get_frames_per_second(), loaded.size(), available.size(),
 		int(get_viewport_rect().size.x * zoom_level), zoom_level,
@@ -437,3 +509,9 @@ func _input(event: InputEvent) -> void:
 		elif event.scancode == KEY_B:
 			rebuild_fog()
 			status = "Fog rebuilt from %d unlocked buildings" % unlocked.size()
+		elif event.scancode == KEY_K:
+			save_game()
+			status = "Saved: %d unlocked, %d coins" % [unlocked.size(), int(coins)]
+		elif event.scancode == KEY_L:
+			if not load_game():
+				status = "No save to load"
