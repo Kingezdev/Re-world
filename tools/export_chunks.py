@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import zlib
 from collections import defaultdict
 
 import geopandas as gpd
@@ -34,6 +35,12 @@ CIVIC_AMENITY = {"school", "university", "college", "hospital", "clinic",
 COMMERCIAL_AMENITY = {"bank", "pharmacy", "restaurant", "fast_food", "cafe", "bar",
                       "fuel", "marketplace", "atm", "bureau_de_change"}
 PRIORITY = {3: 3, 4: 2, 2: 1}   # worship beats civic beats commercial
+VARIANTS = 8         # per-building look variants; stored as c = category + 10 * variant
+
+
+def variant(building_id):
+    """Stable 0..VARIANTS-1 number from the building id (same on every run)."""
+    return zlib.crc32(building_id.encode()) % VARIANTS
 
 
 def categorize(row, area):
@@ -155,9 +162,10 @@ def main():
             minx, miny, maxx, maxy = poly.bounds
             ch["v"].extend(np.round(verts, 2).flatten().tolist())
             ch["i"].extend((tris.astype(np.int64) + base).tolist())
-            ch["c"].extend([cat] * len(verts))
+            bid = f"{etype[0]}{osmid}" + (f"_{n}" if len(parts) > 1 else "")
+            ch["c"].extend([cat + 10 * variant(bid)] * len(verts))
             ch["b"].append({
-                "id": f"{etype[0]}{osmid}" + (f"_{n}" if len(parts) > 1 else ""),
+                "id": bid,
                 "t": cat,
                 "bb": [round(minx - org[0], 1), round(miny - org[1], 1),
                        round(maxx - org[0], 1), round(maxy - org[1], 1)],
@@ -178,7 +186,7 @@ def main():
         ch["v"].extend([round(v, 2) for v in (lx - h, ly - h, lx + h, ly - h,
                                               lx + h, ly + h, lx - h, ly + h)])
         ch["i"].extend([base, base + 1, base + 2, base, base + 2, base + 3])
-        ch["c"].extend([cat] * 4)
+        ch["c"].extend([cat + 10 * variant(p["pid"])] * 4)
         ch["b"].append({"id": p["pid"], "t": cat, "d": 1,
                         "bb": [round(lx - h, 1), round(ly - h, 1),
                                round(lx + h, 1), round(ly + h, 1)]})

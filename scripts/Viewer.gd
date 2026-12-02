@@ -90,8 +90,11 @@ func _load_chunk(key: Vector2) -> void:
 		verts.append(Vector2(flat[k], flat[k + 1]))
 
 	var cols := PoolColorArray()
-	for cat in data["c"]:
-		cols.append(PALETTE[int(cat)])
+	for v in data["c"]:                      # v = category + 10 * variant (Step 5a)
+		var code := int(v)
+		var base: Color = PALETTE[code % 10]
+		var f := 0.88 + 0.035 * float(int(code / 10))
+		cols.append(Color(base.r * f, base.g * f, base.b * f))
 
 	var idx := PoolIntArray()
 	for t in data["i"]:
