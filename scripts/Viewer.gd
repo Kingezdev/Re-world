@@ -68,8 +68,22 @@ const SMOKE_SEED := 1337
 const SMOKE_PERIOD := 48.0      # size of the smoke clouds, in fog pixels (48 = 384 m)
 const SMOKE_CONTRAST := 1.6     # 1.0 = soft, 2.0 = strong cloud pattern
 
+# ---- HUD panel (Step 6f) ----
+const HUD_SCALE := 1.25                       # 1.0 = default text size, 1.5 = bigger
+const HUD_MIN_WIDTH := 360.0                  # panel width before scaling (stops jittering)
+const HUD_BG := Color(0.05, 0.05, 0.08, 0.80)
+const HUD_BORDER := Color(0.35, 0.35, 0.42)   # normal border
+const HUD_BORDER_WARN := Color(1.0, 0.6, 0.15)  # border when stuck
+const HUD_GOLD := Color(1.0, 0.85, 0.3)       # coins
+const HUD_TEXT := Color(0.85, 0.85, 0.88)     # normal text
+const HUD_DIM := Color(0.6, 0.6, 0.65)        # quiet text
+const HUD_GOOD := Color(0.5, 0.9, 0.55)       # everything unlocked
+const HUD_WARN := Color(1.0, 0.65, 0.2)       # stuck, can afford to scout
+const HUD_BAD := Color(1.0, 0.4, 0.35)        # stuck, cannot afford to scout
+
 onready var cam: Camera2D = $Camera2D
 onready var info: Label = $UI/Info
+onready var ui: CanvasLayer = $UI
 
 var chunk_size := 256.0
 var zoom_level := 1.5
@@ -106,6 +120,15 @@ var fog_enabled := true
 var reveals := []     # growing reveals: {pos, r (final radius m), t (seconds), prev (last radius m)}
 var last_reveal_us := 0
 
+# HUD panel pieces (Step 6f)
+var hud: PanelContainer
+var hud_style: StyleBoxFlat
+var hud_coins: Label
+var hud_unlocked: Label
+var hud_reach: Label
+var hud_scout: Label
+var hud_state := -1     # which scout-line look is showing (so colors change only when needed)
+
 
 func _ready() -> void:
 	cam.current = true
@@ -120,6 +143,7 @@ func _ready() -> void:
 	add_child(holder)
 
 	_make_fog()          # added after holder, so it draws on top of the buildings
+	_make_hud()          # panel with coins, income and the scout line
 	reveal_now(START_POS, REVEAL_RADIUS)   # start area is open immediately
 	load_game()          # if a save exists, restore coins and unlocked buildings
 
@@ -156,6 +180,90 @@ func _build_spots() -> void:
 			var c := org + Vector2((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
 			spots.append({"id": str(b["id"]), "pos": c, "t": int(b["t"])})
 	print("Indexed %d unlockable buildings in %d ms" % [spots.size(), OS.get_ticks_msec() - t0])
+
+
+# ---------------- HUD panel (Step 6f) ----------------
+
+# Builds the panel in code: no scene edits needed. Every piece ignores the
+# mouse, so clicking under the panel still unlocks buildings.
+func _make_hud() -> void:
+	hud = PanelContainer.new()
+	hud.rect_position = Vector2(8, 8)
+	hud.rect_scale = Vector2(HUD_SCALE, HUD_SCALE)
+	hud.rect_min_size = Vector2(HUD_MIN_WIDTH, 0)
+	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	hud_style = StyleBoxFlat.new()
+	hud_style.bg_color = HUD_BG
+	hud_style.border_color = HUD_BORDER
+	hud_style.set_border_width_all(2)
+	hud_style.set_corner_radius_all(6)
+	hud_style.content_margin_left = 12.0
+	hud_style.content_margin_right = 12.0
+	hud_style.content_margin_top = 8.0
+	hud_style.content_margin_bottom = 8.0
+	hud.add_stylebox_override("panel", hud_style)
+
+	var box := VBoxContainer.new()
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud.add_child(box)
+
+	hud_coins = _hud_label(box, HUD_GOLD)
+	hud_unlocked = _hud_label(box, HUD_TEXT)
+	hud_reach = _hud_label(box, HUD_DIM)
+	hud_scout = _hud_label(box, HUD_DIM)
+
+	ui.add_child(hud)
+
+
+func _hud_label(parent: Node, col: Color) -> Label:
+	var l := Label.new()
+	l.add_color_override("font_color", col)
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(l)
+	return l
+
+
+# Runs every frame. Setting a label to the same text it already has is free,
+# and colors only change when the "look" changes.
+func _update_hud() -> void:
+	hud_coins.text = "COINS %d    +%.1f/s" % [int(coins), income]
+	hud_unlocked.text = "Unlocked: %d" % unlocked.size()
+	hud_reach.text = "In reach: %s" % _reach_text()
+
+	# 0 normal, 1 all done, 2 stuck and can afford to scout, 3 stuck and cannot afford it
+	var state := 0
+	var cost := scout_cost()
+	if all_done:
+		state = 1
+		hud_scout.text = "Every unlockable building here is unlocked"
+	elif stalled:
+		if coins >= cost:
+			state = 2
+			hud_scout.text = "STUCK: press [G] to scout for %d coins" % int(cost)
+		else:
+			state = 3
+			hud_scout.text = "STUCK: scouting costs %d, you have %d" % [int(cost), int(coins)]
+	else:
+		hud_scout.text = "Scout [G]: %d coins (only when stuck)" % int(cost)
+
+	if state != hud_state:
+		hud_state = state
+		var col := HUD_DIM
+		var border := HUD_BORDER
+		if state == 1:
+			col = HUD_GOOD
+		elif state == 2:
+			col = HUD_WARN
+			border = HUD_BORDER_WARN
+		elif state == 3:
+			col = HUD_BAD
+			border = HUD_BORDER_WARN
+		hud_scout.add_color_override("font_color", col)
+		hud_style.border_color = border
+
+	# keep the debug text just under the panel, whatever size the panel is
+	info.rect_position = Vector2(8, 8 + hud.rect_size.y * HUD_SCALE + 8)
 
 
 # ---------------- saving (Step 6b) ----------------
@@ -676,14 +784,6 @@ func _open_corridor(target: Vector2) -> void:
 		start_reveal(p, BRIDGE_RADIUS)
 
 
-func _scout_line() -> String:
-	if all_done:
-		return "Scouting: every unlockable building in this area is unlocked"
-	if stalled:
-		return "STUCK: nothing in reach. Press [G] to scout for %d coins (scouted %d times)" % [int(scout_cost()), scouts]
-	return "In reach: %s | scout [G] costs %d (only when stuck)" % [_reach_text(), int(scout_cost())]
-
-
 # ---------------- chunks ----------------
 
 func _update_chunks() -> void:
@@ -784,13 +884,14 @@ func _process(delta: float) -> void:
 	if check_stall and reveals.empty():
 		_check_stall()
 	fog.visible = fog_enabled and holder.visible
+	_update_hud()
 	var mp := get_global_mouse_position()
-	info.text = "COINS %d  (+%.1f/s)  | unlocked %d | mouse (%d, %d) m\n%s\nFPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | [U] bulk unlock all | [G] scout | Shift+click free reveal | [R] reset | [B] rebuild | [K] save | [L] load | growing %d | cost %d us\n%s" % [
-		int(coins), income, unlocked.size(), int(mp.x), int(mp.y),
-		_scout_line(),
+	info.text = "%s\nmouse (%d, %d) m | FPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | [U] bulk unlock | [G] scout | Shift+click free reveal | [R] reset | [B] rebuild | [K] save | [L] load | growing %d | cost %d us" % [
+		status,
+		int(mp.x), int(mp.y),
 		Engine.get_frames_per_second(), loaded.size(), available.size(),
 		int(get_viewport_rect().size.x * zoom_level), zoom_level,
-		"ON" if fog_enabled else "OFF", reveals.size(), last_reveal_us, status]
+		"ON" if fog_enabled else "OFF", reveals.size(), last_reveal_us]
 
 
 func _input(event: InputEvent) -> void:
