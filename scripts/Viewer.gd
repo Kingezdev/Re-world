@@ -33,6 +33,27 @@ const UNLOCK_COST = {1: 10.0, 2: 60.0, 3: 150.0, 4: 250.0}
 # category id -> coins earned per second once unlocked
 const INCOME = {1: 0.2, 2: 2.0, 3: 3.0, 4: 5.0}
 
+# ---- Bulk unlock (Step 6c, all categories since 6e) ----
+const BULK_MAX := 500           # most buildings one U press can unlock
+const BULK_PASSES := 20         # how many times it re-scans as the clear area grows
+const REVEALED_ALPHA := 0.5     # a fog pixel below this opacity counts as "revealed"
+# false = nearest to the screen center first, whatever it costs (cheap houses and
+#         expensive buildings mix, and unaffordable ones are skipped);
+# true  = most expensive category first, then nearest (big buildings get bought
+#         before coins go on houses).
+const BULK_EXPENSIVE_FIRST := false
+
+# ---- Paid scouting (Step 6d) ----
+# Scout cost = (SCOUT_BASE + SCOUT_INCOME_SECONDS * income) * SCOUT_GROWTH ^ scouts_done
+# so the price follows your economy: it is always about SCOUT_INCOME_SECONDS seconds of
+# your income (plus the base), and each scout makes the next one more expensive.
+const SCOUT_BASE := 15.0            # flat part of the price (what you pay with no income)
+const SCOUT_INCOME_SECONDS := 45.0  # seconds of income added to the price
+const SCOUT_GROWTH := 1.25          # price multiplier per scout already done
+const SCOUT_MULT_CAP := 30.0        # the growth multiplier never goes above this
+const BRIDGE_RADIUS := 60.0     # meters of smoke cleared by each corridor circle
+const BRIDGE_STEP := 40.0       # distance between corridor circles
+
 # ---- Saving (Step 6b) ----
 const SAVE_PATH := "user://save.json"
 const SAVE_VERSION := 1
@@ -63,6 +84,17 @@ var coins := START_COINS
 var income := 0.0     # coins per second, recalculated whenever unlocked changes
 var status := "Click any house, shop, worship or civic building inside the clear area"
 var save_timer := 0.0
+
+var spots := []       # every unlockable building in the data: {id, pos, t}
+var bridges := []     # extra cleared circles opened by scouting: {pos, r}
+var scouts := 0       # how many times the player has scouted (raises the price)
+var last_pos := START_POS   # where the player last unlocked something (corridor start)
+var check_stall := true     # true = run the "is the player stuck?" check soon
+var stalled := false        # true = no unlockable building in clear ground
+var all_done := false       # true = every unlockable building in the data is unlocked
+var stall_target = null     # {id, pos} nearest unlockable building under the smoke
+var reach_counts := {1: 0, 2: 0, 3: 0, 4: 0}   # not-yet-unlocked buildings in clear ground, per category
+var reach_near := {}        # category -> position of the one nearest your last unlock
 
 var fog: Sprite
 var fog_img: Image
@@ -104,18 +136,41 @@ func _ready() -> void:
 		f = dir.get_next()
 	dir.list_dir_end()
 	print("Found %d chunk files" % available.size())
+	_build_spots()
+
+
+# Reads every chunk once and remembers where each unlockable building is, so
+# the stall check can look beyond the chunks that happen to be loaded.
+func _build_spots() -> void:
+	var t0 := OS.get_ticks_msec()
+	spots.clear()
+	for key in available:
+		var data = _read_json(CHUNK_DIR + "/" + available[key])
+		if not (data is Dictionary):
+			continue
+		var org: Vector2 = key * chunk_size
+		for b in data["b"]:
+			if b.has("d") or not UNLOCK_RADIUS.has(int(b["t"])):
+				continue
+			var bb: Array = b["bb"]
+			var c := org + Vector2((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
+			spots.append({"id": str(b["id"]), "pos": c, "t": int(b["t"])})
+	print("Indexed %d unlockable buildings in %d ms" % [spots.size(), OS.get_ticks_msec() - t0])
 
 
 # ---------------- saving (Step 6b) ----------------
 
-# Writes coins and the unlocked list to user://save.json.
+# Writes coins, the unlocked list, scouting corridors and the scout count.
 # The fog is not saved: it is rebuilt from the unlocked list on load.
 func save_game() -> void:
 	var ul := {}
 	for id in unlocked:
 		var u: Dictionary = unlocked[id]
 		ul[id] = {"x": u["pos"].x, "y": u["pos"].y, "r": u["r"], "t": u["t"]}
-	var data := {"version": SAVE_VERSION, "coins": coins, "unlocked": ul}
+	var bl := []
+	for br in bridges:
+		bl.append({"x": br["pos"].x, "y": br["pos"].y, "r": br["r"]})
+	var data := {"version": SAVE_VERSION, "coins": coins, "unlocked": ul, "bridges": bl, "scouts": scouts}
 	var file := File.new()
 	if file.open(SAVE_PATH, File.WRITE) != OK:
 		status = "Save failed: cannot write " + SAVE_PATH
@@ -126,7 +181,7 @@ func save_game() -> void:
 
 
 # Returns true if a save was found and restored. A missing or damaged save
-# leaves the current game untouched.
+# leaves the current game untouched. Older saves without corridors still load.
 func load_game() -> bool:
 	var file := File.new()
 	if not file.file_exists(SAVE_PATH):
@@ -153,10 +208,29 @@ func load_game() -> bool:
 			continue
 		ul[str(id)] = {"pos": Vector2(float(u["x"]), float(u["y"])), "r": float(u["r"]), "t": int(u["t"])}
 
+	var bl := []
+	if data.has("bridges") and data["bridges"] is Array:
+		for br in data["bridges"]:
+			if br is Dictionary and br.has("x") and br.has("y") and br.has("r"):
+				bl.append({"pos": Vector2(float(br["x"]), float(br["y"])), "r": float(br["r"])})
+
 	unlocked = ul
+	bridges = bl
 	coins = float(data["coins"])
+	scouts = int(data["scouts"]) if data.has("scouts") else 0
+
+	# the unlocked building farthest from the start is the best guess for "the edge"
+	last_pos = START_POS
+	var far := -1.0
+	for uid in unlocked:
+		var dd: float = unlocked[uid]["pos"].distance_squared_to(START_POS)
+		if dd > far:
+			far = dd
+			last_pos = unlocked[uid]["pos"]
+
 	_recalc_income()
 	rebuild_fog()
+	check_stall = true
 	status = "Loaded save: %d unlocked, %d coins" % [unlocked.size(), int(coins)]
 	return true
 
@@ -282,15 +356,19 @@ func _update_reveals(delta: float) -> void:
 # Also overwrites the save, so a reset is permanent.
 func reset_fog() -> void:
 	unlocked.clear()
+	bridges.clear()
+	scouts = 0
+	last_pos = START_POS
 	coins = START_COINS
 	_recalc_income()
 	rebuild_fog()
 	save_game()
+	check_stall = true
 	status = "Reset (save overwritten)"
 
 
-# Rebuilds the fog from scratch using only START_POS and the unlocked list.
-# Loading a save calls this.
+# Rebuilds the fog from scratch using only START_POS, the unlocked list and the
+# scouting corridors. Loading a save calls this.
 func rebuild_fog() -> void:
 	reveals.clear()
 	fog_img.copy_from(fog_orig)
@@ -299,6 +377,8 @@ func rebuild_fog() -> void:
 	for id in unlocked:
 		var u: Dictionary = unlocked[id]
 		_clear_circle(u["pos"], u["r"], 0.0)
+	for br in bridges:
+		_clear_circle(br["pos"], br["r"], 0.0)
 	fog_img.unlock()
 	fog_tex.set_data(fog_img)
 
@@ -320,6 +400,9 @@ func _is_revealed(p: Vector2) -> bool:
 	for id in unlocked:
 		var u: Dictionary = unlocked[id]
 		if p.distance_to(u["pos"]) <= u["r"] * 0.8:
+			return true
+	for br in bridges:
+		if p.distance_to(br["pos"]) <= br["r"] * 0.8:
 			return true
 	return false
 
@@ -379,7 +462,226 @@ func try_unlock(p: Vector2) -> void:
 	unlocked[id] = {"pos": center, "r": r, "t": cat}
 	_recalc_income()
 	start_reveal(center, r)
+	last_pos = center
+	check_stall = true
 	status = "Unlocked %s (category %d) for %d coins. Total unlocked: %d" % [id, cat, int(cost), unlocked.size()]
+
+
+# ---------------- bulk unlock (Step 6c, all categories since 6e) ----------------
+
+# fog_img must be locked. A building counts as revealed when the fog at its
+# center is mostly clear (this is the fast version of _is_revealed).
+func _pixel_revealed(p: Vector2) -> bool:
+	var px := int(floor((p.x + FOG_HALF) / FOG_CELL))
+	var py := int(floor((p.y + FOG_HALF) / FOG_CELL))
+	if px < 0 or py < 0 or px >= fog_w or py >= fog_w:
+		return false
+	return fog_img.get_pixel(px, py).a < REVEALED_ALPHA
+
+
+func _by_dist(a: Dictionary, b: Dictionary) -> bool:
+	return a["d"] < b["d"]
+
+
+func _cheapest_cost() -> float:
+	var m := INF
+	for k in UNLOCK_COST:
+		m = min(m, UNLOCK_COST[k])
+	return m
+
+
+# Unlocks every unlockable building (any category) that is on screen, in clear
+# ground and affordable. Order: see BULK_EXPENSIVE_FIRST. A building you cannot
+# afford is skipped and cheaper ones after it are still bought. Repeats as the
+# clear area grows (still only on screen) until coins run out, nothing new is
+# reachable, or BULK_MAX is hit.
+func bulk_unlock() -> void:
+	var min_cost := _cheapest_cost()
+	var half := get_viewport_rect().size * zoom_level * 0.5
+	var view := Rect2(cam.position - half, half * 2.0)
+	var added := 0
+	var spent := 0.0
+	var counts := {1: 0, 2: 0, 3: 0, 4: 0}
+	var blocked := 0              # in reach and on screen, but too expensive right now
+	var blocked_cost := INF       # cheapest of those
+
+	fog_img.lock()
+	for pass_i in range(BULK_PASSES):
+		var cands := []
+		for key in buildings:
+			var org: Vector2 = key * chunk_size
+			for b in buildings[key]:
+				if b.has("d"):
+					continue
+				var cat := int(b["t"])
+				if not UNLOCK_COST.has(cat):
+					continue
+				var id := str(b["id"])
+				if unlocked.has(id):
+					continue
+				var bb: Array = b["bb"]
+				var c := org + Vector2((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
+				if not view.has_point(c):
+					continue
+				var d: float = c.distance_squared_to(cam.position)
+				if BULK_EXPENSIVE_FIRST:
+					d -= UNLOCK_COST[cat] * 100000000.0
+				cands.append({"id": id, "pos": c, "d": d, "t": cat})
+		cands.sort_custom(self, "_by_dist")
+
+		var pass_added := 0
+		blocked = 0
+		blocked_cost = INF
+		for cd in cands:
+			if added >= BULK_MAX:
+				break
+			if not _pixel_revealed(cd["pos"]):
+				continue
+			var t: int = cd["t"]
+			var cost: float = UNLOCK_COST[t]
+			if coins < cost:
+				blocked += 1
+				blocked_cost = min(blocked_cost, cost)
+				continue
+			coins -= cost
+			spent += cost
+			unlocked[cd["id"]] = {"pos": cd["pos"], "r": UNLOCK_RADIUS[t], "t": t}
+			_clear_circle(cd["pos"], UNLOCK_RADIUS[t], 0.0)
+			last_pos = cd["pos"]
+			counts[t] += 1
+			added += 1
+			pass_added += 1
+		if pass_added == 0 or coins < min_cost or added >= BULK_MAX:
+			break
+	fog_img.unlock()
+	fog_tex.set_data(fog_img)
+
+	if added > 0:
+		_recalc_income()
+		save_game()
+		check_stall = true
+		status = "Bulk unlocked %d (%d houses, %d shops, %d worship, %d civic) for %d coins. Total unlocked: %d" % [
+			added, counts[1], counts[2], counts[3], counts[4], int(spent), unlocked.size()]
+		if blocked > 0:
+			status += " | %d more in reach cost more than you have" % blocked
+	elif blocked > 0:
+		status = "Not enough coins: %d buildings on screen are in reach, the cheapest costs %d and you have %d" % [blocked, int(blocked_cost), int(coins)]
+	elif coins < min_cost:
+		status = "Not enough coins: the cheapest unlock costs %d, you have %d" % [int(min_cost), int(coins)]
+	else:
+		status = _bulk_empty_message()
+
+
+# Explains why U found nothing on screen, using the counts from the last stall check.
+func _bulk_empty_message() -> String:
+	var total: int = reach_counts[1] + reach_counts[2] + reach_counts[3] + reach_counts[4]
+	if total == 0:
+		return "Nothing to bulk unlock: no unlockable buildings in the clear area"
+	var best = null
+	var best_d: float = INF
+	for t in reach_near:
+		var d: float = reach_near[t].distance_squared_to(cam.position)
+		if d < best_d:
+			best_d = d
+			best = reach_near[t]
+	return "%d unlockable buildings are in the clear area but not on screen (%s). Nearest at (%d, %d) m: pan there and press U" % [total, _reach_text(), int(best.x), int(best.y)]
+
+
+# ---------------- paid scouting (Step 6d) ----------------
+
+# Price of the next scout: follows your income, grows with every scout done.
+func scout_cost() -> float:
+	var mult: float = min(pow(SCOUT_GROWTH, float(scouts)), SCOUT_MULT_CAP)
+	return ceil((SCOUT_BASE + SCOUT_INCOME_SECONDS * income) * mult)
+
+
+func _reach_text() -> String:
+	return "%d houses, %d shops, %d worship, %d civic" % [reach_counts[1], reach_counts[2], reach_counts[3], reach_counts[4]]
+
+
+# Runs once the fog animation has finished. Counts the not-yet-unlocked
+# buildings that sit in clear ground (per category) and works out whether the
+# player is stuck (none at all) and which building a scout would head for.
+# It never opens anything by itself.
+# (Not being able to afford a reachable building is NOT a stall: income pays for it.)
+func _check_stall() -> void:
+	check_stall = false
+	stalled = false
+	all_done = false
+	stall_target = null
+	reach_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+	reach_near = {}
+	var near_d := {}
+	var best = null
+	var best_d: float = INF
+
+	fog_img.lock()
+	for s in spots:
+		if unlocked.has(s["id"]):
+			continue
+		var t: int = s["t"]
+		var d: float = s["pos"].distance_squared_to(last_pos)
+		if _pixel_revealed(s["pos"]):
+			reach_counts[t] += 1
+			if not near_d.has(t) or d < near_d[t]:
+				near_d[t] = d
+				reach_near[t] = s["pos"]
+		elif d < best_d:
+			best_d = d
+			best = s
+	fog_img.unlock()
+
+	var total: int = reach_counts[1] + reach_counts[2] + reach_counts[3] + reach_counts[4]
+	if total > 0:
+		return
+	if best == null:
+		all_done = true
+		return
+	stalled = true
+	stall_target = best
+
+
+# The G key. Only works when the player is stuck, so coins are never wasted.
+func scout() -> void:
+	if not reveals.empty():
+		status = "Wait for the smoke to finish clearing"
+		return
+	if check_stall:
+		_check_stall()
+	if all_done:
+		status = "Nothing left to scout: every unlockable building here is unlocked"
+		return
+	if not stalled:
+		status = "No need to scout: in the clear area there are still %s to unlock" % _reach_text()
+		return
+	var cost := scout_cost()
+	if coins < cost:
+		status = "Not enough coins to scout: it costs %d, you have %d" % [int(cost), int(coins)]
+		return
+	coins -= cost
+	scouts += 1
+	var dist := last_pos.distance_to(stall_target["pos"])
+	_open_corridor(stall_target["pos"])
+	check_stall = true
+	save_game()
+	status = "Scouted %d m toward %s for %d coins. Next scout will cost about %d" % [int(dist), stall_target["id"], int(cost), int(scout_cost())]
+
+
+func _open_corridor(target: Vector2) -> void:
+	var dist := last_pos.distance_to(target)
+	var steps := int(max(ceil(dist / BRIDGE_STEP), 1.0))
+	for i in range(1, steps + 1):
+		var p := last_pos.linear_interpolate(target, float(i) / float(steps))
+		bridges.append({"pos": p, "r": BRIDGE_RADIUS})
+		start_reveal(p, BRIDGE_RADIUS)
+
+
+func _scout_line() -> String:
+	if all_done:
+		return "Scouting: every unlockable building in this area is unlocked"
+	if stalled:
+		return "STUCK: nothing in reach. Press [G] to scout for %d coins (scouted %d times)" % [int(scout_cost()), scouts]
+	return "In reach: %s | scout [G] costs %d (only when stuck)" % [_reach_text(), int(scout_cost())]
 
 
 # ---------------- chunks ----------------
@@ -479,10 +781,13 @@ func _process(delta: float) -> void:
 		save_game()
 	_update_chunks()
 	_update_reveals(delta)
+	if check_stall and reveals.empty():
+		_check_stall()
 	fog.visible = fog_enabled and holder.visible
 	var mp := get_global_mouse_position()
-	info.text = "COINS %d  (+%.1f/s)  | unlocked %d | mouse (%d, %d) m\nFPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | Shift+click free reveal | [R] reset | [B] rebuild | [K] save | [L] load | growing %d | cost %d us\n%s" % [
+	info.text = "COINS %d  (+%.1f/s)  | unlocked %d | mouse (%d, %d) m\n%s\nFPS %d | loaded %d/%d | view %d m | zoom %.2f\nFog: %s [F] | click unlocks | [U] bulk unlock all | [G] scout | Shift+click free reveal | [R] reset | [B] rebuild | [K] save | [L] load | growing %d | cost %d us\n%s" % [
 		int(coins), income, unlocked.size(), int(mp.x), int(mp.y),
+		_scout_line(),
 		Engine.get_frames_per_second(), loaded.size(), available.size(),
 		int(get_viewport_rect().size.x * zoom_level), zoom_level,
 		"ON" if fog_enabled else "OFF", reveals.size(), last_reveal_us, status]
@@ -515,3 +820,7 @@ func _input(event: InputEvent) -> void:
 		elif event.scancode == KEY_L:
 			if not load_game():
 				status = "No save to load"
+		elif event.scancode == KEY_U:
+			bulk_unlock()
+		elif event.scancode == KEY_G:
+			scout()
