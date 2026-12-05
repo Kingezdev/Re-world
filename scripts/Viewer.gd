@@ -129,6 +129,11 @@ var hud_reach: Label
 var hud_scout: Label
 var hud_state := -1     # which scout-line look is showing (so colors change only when needed)
 
+# ---- Roof textures (Step 7a.3) ----
+const USE_TEXTURES := true                    # set false to compare FPS with flat colors
+const ATLAS_PATH := "res://art/atlas.png"
+var atlas_tex: Texture = null
+
 
 func _ready() -> void:
 	cam.current = true
@@ -816,6 +821,8 @@ func _update_chunks() -> void:
 					return
 
 
+
+
 func _load_chunk(key: Vector2) -> void:
 	var data = _read_json(CHUNK_DIR + "/" + available[key])
 	if not (data is Dictionary):
@@ -837,16 +844,33 @@ func _load_chunk(key: Vector2) -> void:
 	for t in data["i"]:
 		idx.append(int(t))
 
+	# Atlas UVs from the exporter (Step 7a.2): flat u, v, u, v, ...
+	var use_tex := false
+	var uvs := PoolVector2Array()
+	if USE_TEXTURES and data.has("u"):
+		if atlas_tex == null:
+			atlas_tex = load(ATLAS_PATH)
+		if atlas_tex != null:
+			var uflat: Array = data["u"]
+			if uflat.size() == flat.size():
+				for k in range(0, uflat.size(), 2):
+					uvs.append(Vector2(uflat[k], uflat[k + 1]))
+				use_tex = true
+
 	var arr := []
 	arr.resize(Mesh.ARRAY_MAX)
 	arr[Mesh.ARRAY_VERTEX] = verts
 	arr[Mesh.ARRAY_COLOR] = cols
 	arr[Mesh.ARRAY_INDEX] = idx
+	if use_tex:
+		arr[Mesh.ARRAY_TEX_UV] = uvs
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
 
 	var mi := MeshInstance2D.new()
 	mi.mesh = mesh
+	if use_tex:
+		mi.texture = atlas_tex
 	mi.position = key * chunk_size
 	holder.add_child(mi)
 	loaded[key] = mi

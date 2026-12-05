@@ -37,10 +37,31 @@ COMMERCIAL_AMENITY = {"bank", "pharmacy", "restaurant", "fast_food", "cafe", "ba
 PRIORITY = {3: 3, 4: 2, 2: 1}   # worship beats civic beats commercial
 VARIANTS = 8         # per-building look variants; stored as c = category + 10 * variant
 
+# ---- Step 7a.2: texture atlas layout (must match tools/make_atlas.py) ----
+ATLAS_COLS = 8       # variants 0-7 across
+ATLAS_ROWS = 5       # categories 0-4 down
+UV_PAD = 0.02        # fraction of a tile kept free at each edge (avoids bleeding)
+
 
 def variant(building_id):
     """Stable 0..VARIANTS-1 number from the building id (same on every run)."""
     return zlib.crc32(building_id.encode()) % VARIANTS
+
+
+def atlas_uv(xy, bb, cat, var):
+    """Step 7a.2: atlas UVs for chunk-local points xy (N x 2 array).
+    The building's bounding box bb = (minx, miny, maxx, maxy) is stretched over
+    the tile for (cat, var). Returns a flat [u, v, u, v, ...] list."""
+    minx, miny, maxx, maxy = bb
+    w = max(maxx - minx, 0.01)
+    h = max(maxy - miny, 0.01)
+    lu = np.clip((xy[:, 0] - minx) / w, 0.0, 1.0)
+    lv = np.clip((xy[:, 1] - miny) / h, 0.0, 1.0)
+    lu = UV_PAD + lu * (1.0 - 2.0 * UV_PAD)
+    lv = UV_PAD + lv * (1.0 - 2.0 * UV_PAD)
+    u = (var + lu) / ATLAS_COLS
+    v = (cat + lv) / ATLAS_ROWS
+    return np.round(np.stack([u, v], axis=1), 3).flatten().tolist()
 
 
 def categorize(row, area):
@@ -127,7 +148,7 @@ def main():
     center = gpd.GeoSeries([Point(CENTER_LON, CENTER_LAT)], crs=4326).to_crs(utm).iloc[0]
     ox0, oy0 = center.x, center.y
 
-    chunks = defaultdict(lambda: {"v": [], "i": [], "c": [], "b": []})
+    chunks = defaultdict(lambda: {"v": [], "i": [], "c": [], "u": [], "b": []})
     kept = 0
 
     for idx, row in gdf.iterrows():
@@ -160,15 +181,18 @@ def main():
             base = len(ch["v"]) // 2
             cat = categorize(row, poly.area)
             minx, miny, maxx, maxy = poly.bounds
+            bb_local = (minx - org[0], miny - org[1], maxx - org[0], maxy - org[1])
+            bid = f"{etype[0]}{osmid}" + (f"_{n}" if len(parts) > 1 else "")
+            var = variant(bid)
             ch["v"].extend(np.round(verts, 2).flatten().tolist())
             ch["i"].extend((tris.astype(np.int64) + base).tolist())
-            bid = f"{etype[0]}{osmid}" + (f"_{n}" if len(parts) > 1 else "")
-            ch["c"].extend([cat + 10 * variant(bid)] * len(verts))
+            ch["c"].extend([cat + 10 * var] * len(verts))
+            ch["u"].extend(atlas_uv(verts, bb_local, cat, var))      # Step 7a.2
             ch["b"].append({
                 "id": bid,
                 "t": cat,
-                "bb": [round(minx - org[0], 1), round(miny - org[1], 1),
-                       round(maxx - org[0], 1), round(maxy - org[1], 1)],
+                "bb": [round(bb_local[0], 1), round(bb_local[1], 1),
+                       round(bb_local[2], 1), round(bb_local[3], 1)],
             })
             kept += 1
 
@@ -181,12 +205,16 @@ def main():
         cx, cy = int(x // CHUNK), int(y // CHUNK)
         lx, ly = x - cx * CHUNK, y - cy * CHUNK
         cat = int(p["cat"])
+        var = variant(p["pid"])
         ch = chunks[(cx, cy)]
         base = len(ch["v"]) // 2
         ch["v"].extend([round(v, 2) for v in (lx - h, ly - h, lx + h, ly - h,
                                               lx + h, ly + h, lx - h, ly + h)])
         ch["i"].extend([base, base + 1, base + 2, base, base + 2, base + 3])
-        ch["c"].extend([cat + 10 * variant(p["pid"])] * 4)
+        ch["c"].extend([cat + 10 * var] * 4)
+        quad = np.array([[lx - h, ly - h], [lx + h, ly - h],
+                         [lx + h, ly + h], [lx - h, ly + h]])
+        ch["u"].extend(atlas_uv(quad, (lx - h, ly - h, lx + h, ly + h), cat, var))  # Step 7a.2
         ch["b"].append({"id": p["pid"], "t": cat, "d": 1,
                         "bb": [round(lx - h, 1), round(ly - h, 1),
                                round(lx + h, 1), round(ly + h, 1)]})
@@ -204,10 +232,12 @@ def main():
 
     counts = [len(ch["b"]) for ch in chunks.values()]
     tri_total = sum(len(ch["i"]) // 3 for ch in chunks.values())
+    bad = sum(1 for ch in chunks.values() if len(ch["u"]) != len(ch["v"]))
     print(f"Buildings kept: {kept} (+ {markers} markers)")
     print(f"Chunks written: {len(chunks)}")
     print(f"Buildings per chunk: avg {sum(counts)/len(counts):.0f}, max {max(counts)}")
     print(f"Total triangles: {tri_total}")
+    print(f"Chunks where UV count != vertex count (should be 0): {bad}")
     cats = defaultdict(int)
     for ch in chunks.values():
         for b in ch["b"]:
@@ -217,5 +247,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-    1915-4821-6001 
